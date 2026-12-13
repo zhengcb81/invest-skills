@@ -91,25 +91,32 @@ MONETARY_DIMENSIONS = {
 }
 HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 FY_PATTERN = re.compile(r"FY(\d{4})")
-_REVENUE_SCHEMA_PATTERN = re.compile(r"^3\.(\d+)$")
+_REVENUE_SCHEMA_PATTERN = re.compile(r"^3\.([0-9]+)$")
+_URN_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_CWP_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_WINDOWS_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 SECRET_FIELD_PATTERN = re.compile(
-    r"(^|_)(api_?key|token|password|secret|authorization|private_?key)$",
+    r"(^|_)(api_?key|token|password|secret|secret_?key|secret_?token|authorization|private_?key)$",
     re.IGNORECASE,
 )
 
 
 def _reject_secret_fields(value: Any, path: str = "artifact") -> None:
-    if isinstance(value, dict):
-        for key, child in value.items():
-            normalized = re.sub(r"[^a-zA-Z0-9]+", "_", str(key)).strip("_")
-            _fail(
-                not SECRET_FIELD_PATTERN.search(normalized),
-                f"secret-like field is prohibited: {path}.{key}",
-            )
-            _reject_secret_fields(child, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            _reject_secret_fields(child, f"{path}[{index}]")
+    pending: list[tuple[Any, str]] = [(value, path)]
+    while pending:
+        current, current_path = pending.pop()
+        if isinstance(current, dict):
+            for key, child in current.items():
+                camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key))
+                normalized = re.sub(r"[^a-zA-Z0-9]+", "_", camel_split).strip("_")
+                _fail(
+                    not SECRET_FIELD_PATTERN.search(normalized),
+                    f"secret-like field is prohibited: {current_path}.{key}",
+                )
+                pending.append((child, f"{current_path}.{key}"))
+        elif isinstance(current, list):
+            for index, child in enumerate(current):
+                pending.append((child, f"{current_path}[{index}]"))
 
 
 def _revenue_schema_minor(version: Any) -> int | None:
@@ -238,21 +245,32 @@ def _json_default(value: Any) -> Any:
     )
 
 
-def canonical_sha256(value: Any) -> str:
-    """Hash canonical JSON without depending on revenue-forecast internals."""
+def canonical_json(value: Any) -> str:
+    """Serialize canonical JSON, preserving exact bool/int/float types."""
     _validate_finite_json(value, "hash_payload")
     try:
-        encoded = json.dumps(
+        return json.dumps(
             value,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
             default=_json_default,
-        ).encode("utf-8")
+        )
     except (TypeError, ValueError) as exc:
         raise InvestmentArtifactError(f"invalid canonical JSON: {exc}") from exc
-    return hashlib.sha256(encoded).hexdigest()
+
+
+def _try_canonical_json(value: Any) -> str | None:
+    try:
+        return canonical_json(value)
+    except InvestmentArtifactError:
+        return None
+
+
+def canonical_sha256(value: Any) -> str:
+    """Hash canonical JSON without depending on revenue-forecast internals."""
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
 def text_sha256(value: str) -> str:
@@ -406,6 +424,50 @@ def _validate_finite_json(value: Any, path: str) -> None:
     )
 
 
+def _valid_company_wiki_url(url: str) -> bool:
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    if "\\" in url:
+        return False
+    if url.startswith("urn:company-wiki:"):
+        rest = url[len("urn:company-wiki:") :]
+        if not rest or _WINDOWS_DRIVE_PREFIX.match(rest):
+            return False
+        segments = rest.split(":")
+        return all(
+            bool(seg)
+            and seg not in {".", ".."}
+            and _URN_SEGMENT_PATTERN.fullmatch(seg) is not None
+            for seg in segments
+        )
+    if url.startswith("company-wiki://"):
+        parsed = urlparse(url)
+        if parsed.scheme != "company-wiki" or parsed.params or parsed.query or parsed.fragment:
+            return False
+        netloc = parsed.netloc
+        if (
+            not netloc
+            or netloc in {".", ".."}
+            or _WINDOWS_DRIVE_PREFIX.match(netloc) is not None
+            or _CWP_HOST_PATTERN.fullmatch(netloc) is None
+        ):
+            return False
+        if not parsed.path or not parsed.path.startswith("/"):
+            return False
+        raw_path = parsed.path[1:]
+        if not raw_path:
+            return False
+        segments = raw_path.split("/")
+        return all(
+            bool(seg)
+            and seg not in {".", ".."}
+            and ":" not in seg
+            and _WINDOWS_DRIVE_PREFIX.match(seg) is None
+            for seg in segments
+        )
+    return False
+
+
 def valid_source_url(url: Any) -> bool:
     if url is None:
         return True
@@ -415,7 +477,7 @@ def valid_source_url(url: Any) -> bool:
     if not stripped or stripped != url:
         return False
     if stripped.startswith(("urn:company-wiki:", "company-wiki://")):
-        return True
+        return _valid_company_wiki_url(stripped)
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     return (
@@ -499,6 +561,14 @@ def validate_revenue_forecast(result: dict[str, Any]) -> None:
         and isinstance(result.get("result_sha256"), str)
         and HASH_PATTERN.fullmatch(result["result_sha256"]) is not None,
         "invalid revenue forecast: missing valid result_sha256",
+    )
+    _fail(
+        result.get("draft_limitations") is None
+        and (
+            not isinstance(result.get("publication_receipt"), dict)
+            or result["publication_receipt"].get("formal_output_mode") != "draft"
+        ),
+        "invest-* must only consume formal (non-draft) revenue artifacts",
     )
     _, report, _ = revenue_runtime()
     try:
@@ -603,12 +673,19 @@ def _compact_growth_driver_summary(analysis: dict[str, Any]) -> dict[str, Any]:
 
 
 def revenue_reference(result: dict[str, Any]) -> dict[str, Any]:
+    _fail(
+        isinstance(result, dict) and result.get("draft_limitations") is None,
+        "invest-* must only consume formal (non-draft) revenue artifacts",
+    )
     session = _ACTIVE_VALIDATION_SESSION.get()
-    result_sha = result.get("result_sha256") if isinstance(result, dict) else None
+    result_sha = result.get("result_sha256")
+    current_json: str | None = None
     if session is not None and isinstance(result_sha, str):
         cached = session["forecasts"].get(result_sha)
-        if cached is not None and cached[0] == result:
-            return copy.deepcopy(cached[1])
+        if cached is not None:
+            current_json = _try_canonical_json(result)
+            if current_json is not None and cached[0] == current_json:
+                return copy.deepcopy(cached[1])
     validate_revenue_forecast(result)
     reference = {
         "revenue_reference_schema_version": REVENUE_REFERENCE_SCHEMA_VERSION,
@@ -709,7 +786,7 @@ def revenue_reference(result: dict[str, Any]) -> dict[str, Any]:
     )
     if session is not None and isinstance(result_sha, str):
         session["forecasts"][result_sha] = (
-            copy.deepcopy(result),
+            current_json if current_json is not None else canonical_json(result),
             copy.deepcopy(reference),
         )
     return reference
@@ -1184,8 +1261,13 @@ def adapt_revenue(
     scope: str = "company",
     segment_name: str | None = None,
 ) -> dict[str, Any]:
-    # Formal-only gate: reject explicit drafts and validate publication_receipt
-    # when present, without refusing valid self-contained results that omit it.
+    # Formal-only gate: reject explicit drafts unconditionally and validate
+    # publication_receipt when present, without refusing valid self-contained
+    # results that omit it.
+    _fail(
+        isinstance(result, dict) and result.get("draft_limitations") is None,
+        "invest-* must only consume formal (non-draft) revenue artifacts",
+    )
     receipt = result.get("publication_receipt")
     if receipt is not None:
         _fail(
@@ -1225,10 +1307,6 @@ def adapt_revenue(
         )
         attestation_status = receipt.get("attestation_status", "unattested")
     else:
-        _fail(
-            result.get("draft_limitations") is None,
-            "invest-* must only consume formal (non-draft) revenue artifacts",
-        )
         _fail(
             isinstance(result.get("result_sha256"), str)
             and HASH_PATTERN.fullmatch(result["result_sha256"]) is not None,
@@ -1334,6 +1412,10 @@ def _validate_sources(
         if source.get("accessed_date") is not None:
             parse_iso_date(source["accessed_date"], f"{source_id}.accessed_date")
         if source.get("capture") is not None:
+            _fail(
+                isinstance(source["capture"], dict),
+                f"invalid source capture {source_id}: capture must be an object",
+            )
             try:
                 revenue_runtime()[0].validate_source_capture(source, as_of)
             except Exception as exc:
@@ -2637,10 +2719,13 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
     _fail(isinstance(artifact, dict), "artifact must be an object")
     session = _ACTIVE_VALIDATION_SESSION.get()
     artifact_sha = artifact.get("artifact_sha256")
+    current_json: str | None = None
     if session is not None and isinstance(artifact_sha, str):
         cached = session["artifacts"].get(artifact_sha)
-        if cached is not None and cached == artifact:
-            return
+        if cached is not None:
+            current_json = _try_canonical_json(artifact)
+            if current_json is not None and cached == current_json:
+                return
     _validate_finite_json(artifact, "artifact")
     _reject_secret_fields(artifact, "artifact")
     module, strict, suite_version = _validate_artifact_envelope(artifact)
@@ -2698,7 +2783,9 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
         )
     _validate_artifact_content_hashes(artifact, strict)
     if session is not None and isinstance(artifact_sha, str):
-        session["artifacts"][artifact_sha] = copy.deepcopy(artifact)
+        session["artifacts"][artifact_sha] = (
+            current_json if current_json is not None else canonical_json(artifact)
+        )
 
 
 def read_json(path: str | Path) -> dict[str, Any]:

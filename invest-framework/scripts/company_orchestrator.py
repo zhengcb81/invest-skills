@@ -133,16 +133,16 @@ def _validate_execution_inner(
     _require(normalized == execution["normalized_manifest"], "normalized manifest drift")
     _require(len(execution["financials"]) == len(execution["valuations"]) > 0, "execution segment outputs are incomplete")
     for artifact in execution["financials"]:
-        if not memo.has_semantic(artifact):
+        if not memo.has_semantic(artifact, expected_module="financials"):
             validate_financial_artifact(artifact)
-            memo.record_semantic(artifact)
+            memo.record_semantic(artifact, expected_module="financials")
     for artifact in execution["valuations"]:
-        if not memo.has_semantic(artifact):
+        if not memo.has_semantic(artifact, expected_module="valuation"):
             validate_valuation_artifact(artifact)
-            memo.record_semantic(artifact)
-    if not memo.has_semantic(execution["sotp"]):
+            memo.record_semantic(artifact, expected_module="valuation")
+    if not memo.has_semantic(execution["sotp"], expected_module="sotp"):
         validate_sotp_artifact(execution["sotp"])
-        memo.record_semantic(execution["sotp"])
+        memo.record_semantic(execution["sotp"], expected_module="sotp")
     for artifact in execution["supplementals"]:
         validate_module_semantics(artifact, _validated=memo)
     validate_bundle_artifact(execution["bundle"], _validated=memo)
@@ -214,19 +214,19 @@ def _run_company_inner(
         financial_model = copy.deepcopy(config["financial_model"])
         financial_model["scenario_manifest"] = scenario_manifest
         financial = run_financial_model(frozen_forecast, financial_model)
-        memo.record_semantic(financial)
+        memo.record_semantic(financial, expected_module="financials")
         _require(financial["scope"] == {"type": "segment", "name": config["name"]}, f"financial scope drift: {config['name']}")
         valuation_model = copy.deepcopy(config["valuation_model"])
         valuation_model["scenario_manifest"] = scenario_manifest
         valuation = run_valuation(financial, valuation_model)
-        memo.record_semantic(valuation)
+        memo.record_semantic(valuation, expected_module="valuation")
         _require(valuation["scope"] == financial["scope"], f"valuation scope drift: {config['name']}")
         financials.append(financial)
         valuations.append(valuation)
 
     sotp_model = copy.deepcopy(normalized["sotp_model"])
     sotp = run_sotp(valuations, sotp_model)
-    memo.record_semantic(sotp)
+    memo.record_semantic(sotp, expected_module="sotp")
     supplementals = _validate_supplementals(
         normalized.get("supplemental_artifacts", []), list(supplemental_artifacts or []),
         financials[0]["identity"], _validated=memo,

@@ -367,6 +367,159 @@ class WaveD3InvestContractsTests(unittest.TestCase):
         ref = revenue_reference(minimal_rf)
         self.assertEqual(ref["result_sha256"], minimal_rf["result_sha256"])
 
+    def test_p0_1_module_swap_into_valuations_or_sotp_cannot_bypass_memo(self) -> None:
+        forecast = load_revenue_fixture("recognition")
+        manifest = _company_fixture.manifest_for(forecast)
+        execution = company_orchestrator.run_company(manifest, forecast)
+
+        # Swapping an already-validated financials artifact into valuations MUST fail
+        swapped_val = copy.deepcopy(execution)
+        swapped_val["valuations"][0] = copy.deepcopy(swapped_val["financials"][0])
+        with self.assertRaises(InvestmentArtifactError):
+            company_orchestrator.validate_execution(swapped_val)
+
+        # Swapping an already-validated financials artifact into sotp MUST fail
+        swapped_sotp = copy.deepcopy(execution)
+        swapped_sotp["sotp"] = copy.deepcopy(swapped_sotp["financials"][0])
+        with self.assertRaises(InvestmentArtifactError):
+            company_orchestrator.validate_execution(swapped_sotp)
+
+    def test_p0_2_bool_int_float_type_confusion_cannot_bypass_session_or_memo(self) -> None:
+        sources, parameters, claims = _minimal_evidence(url=None)
+        artifact = create_artifact(
+            "management",
+            _base_identity(),
+            {"type": "company", "name": "Test Co"},
+            _management_data(),
+            sources=sources,
+            parameters=parameters,
+            evidence_claims=claims,
+            include_compliance_receipt=False,
+        )
+
+        # 2023 == 2023.0 in Python, but canonical JSON differs -> MUST miss cache and fail
+        float_tampered = copy.deepcopy(artifact)
+        float_tampered["identity"]["base_year"] = 2023.0
+        self.assertEqual(artifact, float_tampered)  # Python == is fooled!
+        with invest_contracts.validation_session():
+            validate_artifact(artifact)
+            with self.assertRaises(InvestmentArtifactError):
+                validate_artifact(float_tampered)
+
+        memo = bundle_validator.ValidationMemo()
+        memo.record_artifact(artifact)
+        memo.record_semantic(artifact, expected_module="management")
+        self.assertTrue(memo.has_artifact(artifact))
+        self.assertFalse(memo.has_artifact(float_tampered))
+        self.assertFalse(memo.has_semantic(float_tampered, expected_module="management"))
+
+        # False == 0 / True == 1 in Python -> MUST miss cache and fail on forecast memo/session
+        forecast = load_revenue_fixture("direct")
+        bool_tampered = copy.deepcopy(forecast)
+        bool_tampered["publication_receipt"]["freeform_override_allowed"] = 0
+        self.assertEqual(forecast, bool_tampered)  # Python == is fooled!
+        with invest_contracts.validation_session():
+            ref = revenue_reference(forecast)
+            memo.record_forecast(forecast, ref)
+            self.assertIsNotNone(memo.get_forecast_ref(forecast))
+            self.assertIsNone(memo.get_forecast_ref(bool_tampered))
+            with self.assertRaises(InvestmentArtifactError):
+                revenue_reference(bool_tampered)
+
+    def test_p1_1_company_wiki_url_syntax_rejects_traversal_drives_and_whitespace(self) -> None:
+        valid_cases = (
+            None,
+            "urn:company-wiki:source:sha256:" + "a" * 64,
+            "urn:company-wiki:doc-123:v1",
+            "company-wiki://filings/test-co/2023-ar.pdf",
+            "company-wiki://local/doc.pdf",
+        )
+        for url in valid_cases:
+            with self.subTest(valid=url):
+                self.assertTrue(valid_source_url(url))
+
+        invalid_cases = (
+            "urn:company-wiki:",
+            "urn:company-wiki:..",
+            "urn:company-wiki:source:..",
+            "urn:company-wiki:source:.",
+            "urn:company-wiki:source::empty",
+            "urn:company-wiki:C:windows",
+            "urn:company-wiki:C:\\secret.pdf",
+            "urn:company-wiki:source/path",
+            "urn:company-wiki:source with space",
+            "urn:company-wiki:source\nline",
+            "company-wiki://",
+            "company-wiki:///etc/passwd",
+            "company-wiki://local",
+            "company-wiki://local/",
+            "company-wiki://C:/Windows/win.ini",
+            "company-wiki://local/C:/secret.pdf",
+            "company-wiki://local/../secret.pdf",
+            "company-wiki://local/./secret.pdf",
+            "company-wiki://../secret.pdf",
+            "company-wiki://local/a\\b.pdf",
+            "company-wiki://local/a b.pdf",
+            "company-wiki://local/a\x00b.pdf",
+            "company-wiki://local/doc.pdf?x=1",
+        )
+        for bad_url in invalid_cases:
+            with self.subTest(invalid=bad_url):
+                self.assertFalse(valid_source_url(bad_url))
+
+    def test_p1_2_draft_limitations_rejected_unconditionally_even_with_formal_receipt(self) -> None:
+        result = copy.deepcopy(load_revenue_fixture("direct"))
+        self.assertIn("publication_receipt", result)
+        result["draft_limitations"] = ["missing capture"]
+        result = _rehash_forecast(result)
+
+        with self.assertRaisesRegex(InvestmentArtifactError, "draft"):
+            invest_contracts.validate_revenue_forecast(result)
+        with self.assertRaisesRegex(InvestmentArtifactError, "draft"):
+            adapt_revenue(result)
+        with self.assertRaisesRegex(InvestmentArtifactError, "draft"):
+            revenue_reference(result)
+
+    def test_p2_camelcase_secrets_ascii_schema_and_non_dict_capture_rejected(self) -> None:
+        # CamelCase and compound secret keys rejected
+        for key_name in ("apiKey", "secretKey", "secretToken", "clientSecret", "accessToken", "privateKey"):
+            with self.subTest(key_name=key_name):
+                sources, parameters, claims = _minimal_evidence(url=None)
+                sources[0][key_name] = "sensitive-value"
+                with self.assertRaisesRegex(InvestmentArtifactError, "secret-like field"):
+                    create_artifact(
+                        "management",
+                        _base_identity(),
+                        {"type": "company", "name": "Test Co"},
+                        _management_data(),
+                        sources=sources,
+                        parameters=parameters,
+                        evidence_claims=claims,
+                        include_compliance_receipt=False,
+                    )
+
+        # Non-ASCII digits rejected by _is_modern_revenue_schema
+        self.assertFalse(invest_contracts._is_modern_revenue_schema("3.\u0667"))
+        self.assertFalse(invest_contracts._is_modern_revenue_schema("3.\uff18"))
+        self.assertTrue(invest_contracts._is_modern_revenue_schema("3.10"))
+
+        # Non-dict source.capture rejected cleanly
+        for bad_capture in ("not-a-dict", ["list"], 123, True):
+            with self.subTest(bad_capture=bad_capture):
+                sources, parameters, claims = _minimal_evidence(url=None)
+                sources[0]["capture"] = bad_capture
+                with self.assertRaisesRegex(InvestmentArtifactError, "capture must be an object"):
+                    create_artifact(
+                        "management",
+                        _base_identity(),
+                        {"type": "company", "name": "Test Co"},
+                        _management_data(),
+                        sources=sources,
+                        parameters=parameters,
+                        evidence_claims=claims,
+                        include_compliance_receipt=False,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

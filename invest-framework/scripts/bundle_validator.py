@@ -27,6 +27,7 @@ from invest_contracts import (  # noqa: E402
     CURRENT_SEMANTIC_SUITE_VERSIONS,
     InvestmentArtifactError,
     SCENARIOS,
+    canonical_json,
     canonical_sha256,
     create_artifact,
     normalize_revenue_reference,
@@ -59,21 +60,30 @@ def _require(condition: object, message: str) -> None:
 
 
 class ValidationMemo:
-    """Single-run validation cache to avoid redundant re-validation of identical artifacts."""
+    """Single-run validation cache keyed by exact canonical JSON bytes and module."""
 
     def __init__(self) -> None:
-        self._artifacts: dict[str, dict[str, Any]] = {}
-        self._semantic: dict[str, dict[str, Any]] = {}
-        self._bundles: dict[str, dict[str, Any]] = {}
-        self._forecasts: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        self._artifacts: dict[str, str] = {}
+        self._semantic: dict[tuple[str, str], str] = {}
+        self._bundles: dict[str, str] = {}
+        self._forecasts: dict[str, tuple[str, dict[str, Any]]] = {}
 
     @staticmethod
-    def _matches(store: dict[str, dict[str, Any]], artifact: dict[str, Any]) -> bool:
+    def _canonical(obj: Any) -> str | None:
+        try:
+            return canonical_json(obj)
+        except InvestmentArtifactError:
+            return None
+
+    def _matches(self, store: dict[str, str], artifact: dict[str, Any]) -> bool:
         sha = artifact.get("artifact_sha256")
         if not isinstance(sha, str):
             return False
         cached = store.get(sha)
-        return cached is not None and cached == artifact
+        if cached is None:
+            return False
+        current = self._canonical(artifact)
+        return current is not None and cached == current
 
     def has_artifact(self, artifact: dict[str, Any]) -> bool:
         return self._matches(self._artifacts, artifact)
@@ -81,17 +91,40 @@ class ValidationMemo:
     def record_artifact(self, artifact: dict[str, Any]) -> None:
         sha = artifact.get("artifact_sha256")
         if isinstance(sha, str):
-            self._artifacts[sha] = copy.deepcopy(artifact)
+            encoded = self._canonical(artifact)
+            if encoded is not None:
+                self._artifacts[sha] = encoded
 
-    def has_semantic(self, artifact: dict[str, Any]) -> bool:
-        return self._matches(self._semantic, artifact)
-
-    def record_semantic(self, artifact: dict[str, Any]) -> None:
+    def has_semantic(
+        self, artifact: dict[str, Any], expected_module: str | None = None
+    ) -> bool:
         sha = artifact.get("artifact_sha256")
-        if isinstance(sha, str):
-            snapshot = copy.deepcopy(artifact)
-            self._artifacts[sha] = snapshot
-            self._semantic[sha] = snapshot
+        actual_module = artifact.get("module")
+        if not isinstance(sha, str) or not isinstance(actual_module, str):
+            return False
+        module = expected_module if expected_module is not None else actual_module
+        if actual_module != module:
+            return False
+        cached = self._semantic.get((module, sha))
+        if cached is None:
+            return False
+        current = self._canonical(artifact)
+        return current is not None and cached == current
+
+    def record_semantic(
+        self, artifact: dict[str, Any], expected_module: str | None = None
+    ) -> None:
+        sha = artifact.get("artifact_sha256")
+        actual_module = artifact.get("module")
+        if not isinstance(sha, str) or not isinstance(actual_module, str):
+            return
+        module = expected_module if expected_module is not None else actual_module
+        if actual_module != module:
+            return
+        encoded = self._canonical(artifact)
+        if encoded is not None:
+            self._artifacts[sha] = encoded
+            self._semantic[(module, sha)] = encoded
 
     def has_bundle(self, artifact: dict[str, Any]) -> bool:
         return self._matches(self._bundles, artifact)
@@ -99,29 +132,40 @@ class ValidationMemo:
     def record_bundle(self, artifact: dict[str, Any]) -> None:
         sha = artifact.get("artifact_sha256")
         if isinstance(sha, str):
-            snapshot = copy.deepcopy(artifact)
-            self._artifacts[sha] = snapshot
-            self._bundles[sha] = snapshot
+            encoded = self._canonical(artifact)
+            if encoded is not None:
+                self._artifacts[sha] = encoded
+                self._bundles[sha] = encoded
 
     def get_forecast_ref(self, forecast: dict[str, Any]) -> dict[str, Any] | None:
         sha = forecast.get("result_sha256")
         if not isinstance(sha, str):
             return None
         cached = self._forecasts.get(sha)
-        if cached is not None and cached[0] == forecast:
+        if cached is None:
+            return None
+        current = self._canonical(forecast)
+        if current is not None and cached[0] == current:
             return copy.deepcopy(cached[1])
         return None
 
     def record_forecast(self, forecast: dict[str, Any], ref: dict[str, Any]) -> None:
         sha = forecast.get("result_sha256")
         if isinstance(sha, str):
-            self._forecasts[sha] = (copy.deepcopy(forecast), copy.deepcopy(ref))
+            encoded = self._canonical(forecast)
+            if encoded is not None:
+                self._forecasts[sha] = (encoded, copy.deepcopy(ref))
 
 
 def validate_module_semantics(
     artifact: dict[str, Any], *, _validated: ValidationMemo | None = None
 ) -> None:
-    if _validated is not None and _validated.has_semantic(artifact):
+    module = artifact.get("module") if isinstance(artifact, dict) else None
+    if (
+        _validated is not None
+        and isinstance(module, str)
+        and _validated.has_semantic(artifact, expected_module=module)
+    ):
         return
     if _validated is None or not _validated.has_artifact(artifact):
         validate_artifact(artifact)
@@ -129,7 +173,7 @@ def validate_module_semantics(
     if validator is not None:
         validator(artifact)
     if _validated is not None:
-        _validated.record_semantic(artifact)
+        _validated.record_semantic(artifact, expected_module=artifact["module"])
 
 
 def _scope_key(artifact: dict[str, Any]) -> tuple[str, str]:
