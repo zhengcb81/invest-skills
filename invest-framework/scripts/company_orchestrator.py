@@ -21,12 +21,16 @@ for path in (
         sys.path.insert(0, str(path))
 
 from bundle_validator import (  # noqa: E402
-    render_bundle_markdown, run_bundle, validate_bundle_artifact, validate_module_semantics,
+    ValidationMemo,
+    render_bundle_markdown,
+    run_bundle,
+    validate_bundle_artifact,
+    validate_module_semantics,
 )
 from financial_model import run_financial_model, validate_financial_artifact  # noqa: E402
 from invest_contracts import (  # noqa: E402
     InvestmentArtifactError, build_scenario_manifest, canonical_sha256,
-    read_json, revenue_reference, text_sha256, validate_revenue_forecast, write_new_json,
+    read_json, revenue_reference, text_sha256, validation_session, write_new_json,
 )
 from manifest_contract import ManifestContractError, scenario_manifest_from_policy, validate_manifest  # noqa: E402
 from sotp_model import run_sotp, validate_sotp_artifact  # noqa: E402
@@ -46,7 +50,7 @@ def _inventory(artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "module": artifact["module"], "scope": artifact["scope"],
             "artifact_id": artifact["artifact_id"], "artifact_sha256": artifact["artifact_sha256"],
-            "compliance_receipt_sha256": artifact["compliance_receipt"]["receipt_sha256"],
+            "compliance_receipt_sha256": (artifact.get("compliance_receipt") or {}).get("receipt_sha256"),
         }
         for artifact in artifacts
     ]
@@ -56,9 +60,11 @@ def _scope_key(module: str, scope: dict[str, Any]) -> tuple[str, str, str]:
     return module, scope["type"], scope.get("name", "")
 
 
-def _build_success_receipt(execution: dict[str, Any]) -> dict[str, Any]:
+def _build_success_receipt(
+    execution: dict[str, Any], *, _revenue_ref: dict[str, Any] | None = None
+) -> dict[str, Any]:
     forecast = execution["frozen_revenue_forecast"]
-    revenue_ref = revenue_reference(forecast)
+    revenue_ref = _revenue_ref if _revenue_ref is not None else revenue_reference(forecast)
     revenue_compliance_status = revenue_ref["revenue_compliance_status"]
     artifacts = [
         *execution["financials"], *execution["valuations"], execution["sotp"],
@@ -98,15 +104,28 @@ def _build_success_receipt(execution: dict[str, Any]) -> dict[str, Any]:
     return receipt
 
 
-def validate_execution(execution: dict[str, Any]) -> None:
+def validate_execution(
+    execution: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> None:
     """Recompute every state transition before a formal company analysis is published."""
+    with validation_session():
+        _validate_execution_inner(execution, _validated=_validated)
+
+
+def _validate_execution_inner(
+    execution: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> None:
     required = {
         "normalized_manifest", "frozen_revenue_forecast", "financials", "valuations",
         "sotp", "supplementals", "bundle", "report_markdown", "output_files", "receipt",
     }
     _require(isinstance(execution, dict) and required <= set(execution), "execution is incomplete")
+    memo = _validated if _validated is not None else ValidationMemo()
     forecast = execution["frozen_revenue_forecast"]
-    validate_revenue_forecast(forecast)
+    revenue_ref = memo.get_forecast_ref(forecast)
+    if revenue_ref is None:
+        revenue_ref = revenue_reference(forecast)
+        memo.record_forecast(forecast, revenue_ref)
     try:
         normalized = validate_manifest(execution["normalized_manifest"], forecast)
     except ManifestContractError as exc:
@@ -114,16 +133,22 @@ def validate_execution(execution: dict[str, Any]) -> None:
     _require(normalized == execution["normalized_manifest"], "normalized manifest drift")
     _require(len(execution["financials"]) == len(execution["valuations"]) > 0, "execution segment outputs are incomplete")
     for artifact in execution["financials"]:
-        validate_financial_artifact(artifact)
+        if not memo.has_semantic(artifact):
+            validate_financial_artifact(artifact)
+            memo.record_semantic(artifact)
     for artifact in execution["valuations"]:
-        validate_valuation_artifact(artifact)
-    validate_sotp_artifact(execution["sotp"])
+        if not memo.has_semantic(artifact):
+            validate_valuation_artifact(artifact)
+            memo.record_semantic(artifact)
+    if not memo.has_semantic(execution["sotp"]):
+        validate_sotp_artifact(execution["sotp"])
+        memo.record_semantic(execution["sotp"])
     for artifact in execution["supplementals"]:
-        validate_module_semantics(artifact)
-    validate_bundle_artifact(execution["bundle"])
-    expected_report = render_bundle_markdown(execution["bundle"])
+        validate_module_semantics(artifact, _validated=memo)
+    validate_bundle_artifact(execution["bundle"], _validated=memo)
+    expected_report = render_bundle_markdown(execution["bundle"], _validated=memo)
     _require(execution["report_markdown"] == expected_report, "formal report must come from the validated bundle renderer")
-    expected_receipt = _build_success_receipt(execution)
+    expected_receipt = _build_success_receipt(execution, _revenue_ref=revenue_ref)
     _require(execution["receipt"] == expected_receipt, "execution receipt mismatch")
 
 
@@ -131,10 +156,12 @@ def _validate_supplementals(
     declarations: list[dict[str, Any]],
     supplied: list[dict[str, Any]],
     identity: dict[str, Any],
+    *,
+    _validated: ValidationMemo | None = None,
 ) -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
     for artifact in supplied:
-        validate_module_semantics(artifact)
+        validate_module_semantics(artifact, _validated=_validated)
         _require(artifact["module"] in {"management", "moat", "distribution"}, f"unsupported supplemental module: {artifact['module']}")
         _require(artifact["identity"] == identity, f"supplemental identity mismatch: {artifact['module']}")
         _require(artifact["artifact_id"] not in by_id, "duplicate supplied supplemental artifact")
@@ -157,9 +184,20 @@ def run_company(
     supplemental_artifacts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the full declared graph in memory and return validated frozen outputs."""
+    with validation_session():
+        return _run_company_inner(manifest, forecast, supplemental_artifacts)
+
+
+def _run_company_inner(
+    manifest: dict[str, Any],
+    forecast: dict[str, Any],
+    supplemental_artifacts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    memo = ValidationMemo()
     frozen_forecast = copy.deepcopy(forecast)
     # The reference owner performs strong validation once on this unchanged value.
     revenue_ref = revenue_reference(frozen_forecast)
+    memo.record_forecast(frozen_forecast, revenue_ref)
     try:
         normalized = validate_manifest(manifest, frozen_forecast)
     except ManifestContractError as exc:
@@ -176,22 +214,22 @@ def run_company(
         financial_model = copy.deepcopy(config["financial_model"])
         financial_model["scenario_manifest"] = scenario_manifest
         financial = run_financial_model(frozen_forecast, financial_model)
-        validate_financial_artifact(financial)
+        memo.record_semantic(financial)
         _require(financial["scope"] == {"type": "segment", "name": config["name"]}, f"financial scope drift: {config['name']}")
         valuation_model = copy.deepcopy(config["valuation_model"])
         valuation_model["scenario_manifest"] = scenario_manifest
         valuation = run_valuation(financial, valuation_model)
-        validate_valuation_artifact(valuation)
+        memo.record_semantic(valuation)
         _require(valuation["scope"] == financial["scope"], f"valuation scope drift: {config['name']}")
         financials.append(financial)
         valuations.append(valuation)
 
     sotp_model = copy.deepcopy(normalized["sotp_model"])
     sotp = run_sotp(valuations, sotp_model)
-    validate_sotp_artifact(sotp)
+    memo.record_semantic(sotp)
     supplementals = _validate_supplementals(
         normalized.get("supplemental_artifacts", []), list(supplemental_artifacts or []),
-        financials[0]["identity"],
+        financials[0]["identity"], _validated=memo,
     )
     bundle_inputs = [*financials, *valuations, sotp, *supplementals]
     bundle_plan = copy.deepcopy(normalized["bundle_plan"])
@@ -201,6 +239,7 @@ def run_company(
         bundle_inputs, bundle_plan, manifest_snapshot=normalized,
         frozen_revenue_forecast=frozen_forecast,
         supplemental_artifact_ids=[item["artifact_id"] for item in supplementals],
+        _validated=memo,
     )
     _require(bundle["revenue_forecast_ref"] == revenue_ref, "bundle revenue lineage drift")
 
@@ -215,10 +254,10 @@ def run_company(
         "normalized_manifest": normalized, "frozen_revenue_forecast": frozen_forecast,
         "financials": financials, "valuations": valuations, "sotp": sotp,
         "supplementals": supplementals, "bundle": bundle,
-        "report_markdown": render_bundle_markdown(bundle), "output_files": output_files,
+        "report_markdown": render_bundle_markdown(bundle, _validated=memo), "output_files": output_files,
     }
-    execution["receipt"] = _build_success_receipt(execution)
-    validate_execution(execution)
+    execution["receipt"] = _build_success_receipt(execution, _revenue_ref=revenue_ref)
+    validate_execution(execution, _validated=memo)
     return execution
 
 

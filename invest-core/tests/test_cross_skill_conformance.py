@@ -37,11 +37,17 @@ _REVENUE = _revenue_root()
 sys.path.insert(0, str(_REVENUE / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-# Revenue-forecast impl (schema 3.5, contracts/evidence.py)
-from contracts.evidence import (  # noqa: E402
-    canonical_sha256 as revenue_canonical_sha256,
-    text_sha256 as revenue_text_sha256,
-)
+# Revenue-forecast impl (schema 3.5+, rf_forecast.contracts.evidence or legacy contracts.evidence)
+try:
+    from rf_forecast.contracts.evidence import (  # noqa: E402
+        canonical_sha256 as revenue_canonical_sha256,
+        text_sha256 as revenue_text_sha256,
+    )
+except ImportError:
+    from contracts.evidence import (  # noqa: E402
+        canonical_sha256 as revenue_canonical_sha256,
+        text_sha256 as revenue_text_sha256,
+    )
 
 # Invest-core impl (independent, suite 5.2)
 from invest_contracts import (  # noqa: E402

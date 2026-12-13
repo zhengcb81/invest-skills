@@ -10,6 +10,7 @@ reject it.
 from __future__ import annotations
 
 import copy
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -24,8 +25,9 @@ for path in (
 sys.path.insert(0, str(SUITE / "tests_support"))
 # revenue-forecast is a sibling of invest-skills under ~/Projects; the
 # REVENUE_FORECAST_DIR environment variable takes precedence when set.
-sys.path.insert(0, str(SUITE.parent / "revenue-forecast" / "scripts"))
-sys.path.insert(0, str(SUITE.parent / "revenue-forecast" / "tests"))
+_RF_ROOT = Path(os.environ.get("REVENUE_FORECAST_DIR") or str(SUITE.parent / "revenue-forecast")).resolve()
+sys.path.insert(0, str(_RF_ROOT / "scripts"))
+sys.path.insert(0, str(_RF_ROOT / "tests"))
 
 from company_orchestrator import validate_execution  # noqa: E402
 from invest_contracts import (  # noqa: E402
@@ -33,14 +35,23 @@ from invest_contracts import (  # noqa: E402
     adapt_revenue,
     validate_revenue_forecast,
 )
-from revenue_core import canonical_sha256, run_forecast  # noqa: E402
-from revenue_publication import (  # noqa: E402
-    VerificationContext,
-    build_publication_receipt,
-    expected_publication_gates,
-)
-from revenue_core import ENGINE_VERSION  # noqa: E402
-from revenue_report import validate_forecast_output  # noqa: E402
+try:
+    from rf_forecast.engine.revenue_core import ENGINE_VERSION, canonical_sha256  # noqa: E402
+    from rf_forecast.reporting.forecast_application import run_forecast  # noqa: E402
+    from rf_forecast.reporting.revenue_publication import (  # noqa: E402
+        VerificationContext,
+        build_publication_receipt,
+        expected_publication_gates,
+    )
+    from rf_forecast.reporting.revenue_report import validate_forecast_output  # noqa: E402
+except ImportError:
+    from revenue_core import ENGINE_VERSION, canonical_sha256, run_forecast  # noqa: E402
+    from revenue_publication import (  # noqa: E402
+        VerificationContext,
+        build_publication_receipt,
+        expected_publication_gates,
+    )
+    from revenue_report import validate_forecast_output  # noqa: E402
 from test_recognition_bridge import forecast_document  # noqa: E402
 
 

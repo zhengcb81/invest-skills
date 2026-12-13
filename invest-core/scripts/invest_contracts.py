@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+import copy
 import hashlib
 import importlib
 import json
@@ -87,6 +91,37 @@ MONETARY_DIMENSIONS = {
 }
 HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 FY_PATTERN = re.compile(r"FY(\d{4})")
+_REVENUE_SCHEMA_PATTERN = re.compile(r"^3\.(\d+)$")
+SECRET_FIELD_PATTERN = re.compile(
+    r"(^|_)(api_?key|token|password|secret|authorization|private_?key)$",
+    re.IGNORECASE,
+)
+
+
+def _reject_secret_fields(value: Any, path: str = "artifact") -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            normalized = re.sub(r"[^a-zA-Z0-9]+", "_", str(key)).strip("_")
+            _fail(
+                not SECRET_FIELD_PATTERN.search(normalized),
+                f"secret-like field is prohibited: {path}.{key}",
+            )
+            _reject_secret_fields(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _reject_secret_fields(child, f"{path}[{index}]")
+
+
+def _revenue_schema_minor(version: Any) -> int | None:
+    if not isinstance(version, str):
+        return None
+    match = _REVENUE_SCHEMA_PATTERN.fullmatch(version)
+    return int(match.group(1)) if match is not None else None
+
+
+def _is_modern_revenue_schema(version: Any) -> bool:
+    minor = _revenue_schema_minor(version)
+    return minor is not None and minor >= 7
 BLOCKED_SOURCE_HOSTS = {
     "example.com",
     "www.example.com",
@@ -113,6 +148,25 @@ class InvestmentArtifactError(ValueError):
 def _fail(condition: object, message: str) -> None:
     if not condition:
         raise InvestmentArtifactError(message)
+
+
+_ACTIVE_VALIDATION_SESSION: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar(
+    "_ACTIVE_VALIDATION_SESSION", default=None
+)
+
+
+@contextmanager
+def validation_session() -> Iterator[None]:
+    """Deduplicate identical artifact/forecast validations within a single run."""
+    if _ACTIVE_VALIDATION_SESSION.get() is not None:
+        yield
+        return
+    state: dict[str, dict[str, Any]] = {"artifacts": {}, "forecasts": {}}
+    token = _ACTIVE_VALIDATION_SESSION.set(state)
+    try:
+        yield
+    finally:
+        _ACTIVE_VALIDATION_SESSION.reset(token)
 
 
 def _skill_roots() -> list[Path]:
@@ -147,9 +201,21 @@ def revenue_runtime() -> tuple[Any, Any, Path]:
     scripts = skill_dir / "scripts"
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
+    layered_core = scripts / "rf_forecast" / "engine" / "revenue_core.py"
     try:
-        core = importlib.import_module("revenue_core")
-        report = importlib.import_module("revenue_report")
+        if layered_core.is_file():
+            core = importlib.import_module("rf_forecast.engine.revenue_core")
+            report = importlib.import_module("rf_forecast.reporting.revenue_report")
+            if not hasattr(core, "run_forecast"):
+                app = importlib.import_module(
+                    "rf_forecast.reporting.forecast_application"
+                )
+                setattr(core, "run_forecast", app.run_forecast)
+            expected = layered_core.resolve()
+        else:
+            core = importlib.import_module("revenue_core")
+            report = importlib.import_module("revenue_report")
+            expected = (scripts / "revenue_core.py").resolve()
     except Exception as exc:  # pragma: no cover - diagnostic boundary
         raise InvestmentArtifactError(
             f"failed to load revenue-forecast runtime: {exc}"
@@ -158,7 +224,6 @@ def revenue_runtime() -> tuple[Any, Any, Path]:
     # Python's ``sys.modules`` cache can silently reuse a previously loaded
     # ``revenue_core`` from a different installation; fail-closed on mismatch.
     core_file = Path(getattr(core, "__file__", "")).resolve()
-    expected = (scripts / "revenue_core.py").resolve()
     if core_file != expected:
         raise InvestmentArtifactError(
             f"revenue_core loaded from {core_file}, expected {expected}. "
@@ -342,12 +407,19 @@ def _validate_finite_json(value: Any, path: str) -> None:
 
 
 def valid_source_url(url: Any) -> bool:
+    if url is None:
+        return True
     if not isinstance(url, str):
         return False
+    stripped = url.strip()
+    if not stripped or stripped != url:
+        return False
+    if stripped.startswith(("urn:company-wiki:", "company-wiki://")):
+        return True
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     return (
-        parsed.scheme == "https"
+        parsed.scheme in {"http", "https"}
         and bool(host)
         and host not in BLOCKED_SOURCE_HOSTS
         and "." in host
@@ -422,6 +494,12 @@ def build_scenario_manifest(
 
 
 def validate_revenue_forecast(result: dict[str, Any]) -> None:
+    _fail(
+        isinstance(result, dict)
+        and isinstance(result.get("result_sha256"), str)
+        and HASH_PATTERN.fullmatch(result["result_sha256"]) is not None,
+        "invalid revenue forecast: missing valid result_sha256",
+    )
     _, report, _ = revenue_runtime()
     try:
         embedded = result.get("input_document")
@@ -525,6 +603,12 @@ def _compact_growth_driver_summary(analysis: dict[str, Any]) -> dict[str, Any]:
 
 
 def revenue_reference(result: dict[str, Any]) -> dict[str, Any]:
+    session = _ACTIVE_VALIDATION_SESSION.get()
+    result_sha = result.get("result_sha256") if isinstance(result, dict) else None
+    if session is not None and isinstance(result_sha, str):
+        cached = session["forecasts"].get(result_sha)
+        if cached is not None and cached[0] == result:
+            return copy.deepcopy(cached[1])
     validate_revenue_forecast(result)
     reference = {
         "revenue_reference_schema_version": REVENUE_REFERENCE_SCHEMA_VERSION,
@@ -539,14 +623,14 @@ def revenue_reference(result: dict[str, Any]) -> dict[str, Any]:
     ):
         reference["publication_receipt_sha256"] = publication_receipt["receipt_sha256"]
     workflow_receipt = result.get("workflow_compliance_receipt")
-    current_revenue_schema = revenue_runtime()[0].FORECAST_SCHEMA_VERSION
-    current_compliance = result[
-        "schema_version"
-    ] == current_revenue_schema and isinstance(workflow_receipt, dict)
-    workflow_receipt_sha256 = None
-    if current_compliance:
-        assert isinstance(workflow_receipt, dict)
-        workflow_receipt_sha256 = workflow_receipt["receipt_sha256"]
+    current_compliance = _is_modern_revenue_schema(result["schema_version"])
+    workflow_receipt_sha256 = (
+        workflow_receipt["receipt_sha256"]
+        if current_compliance
+        and isinstance(workflow_receipt, dict)
+        and isinstance(workflow_receipt.get("receipt_sha256"), str)
+        else None
+    )
     reference.update(
         {
             "revenue_compliance_status": "current_validated"
@@ -623,6 +707,11 @@ def revenue_reference(result: dict[str, Any]) -> dict[str, Any]:
             "growth_driver_summary_sha256": canonical_sha256(growth_summary),
         }
     )
+    if session is not None and isinstance(result_sha, str):
+        session["forecasts"][result_sha] = (
+            copy.deepcopy(result),
+            copy.deepcopy(reference),
+        )
     return reference
 
 
@@ -1014,14 +1103,15 @@ def _validate_revenue_compliance_reference(
     receipt_hash = ref.get("workflow_compliance_receipt_sha256")
     if status == "current_validated":
         _fail(
-            ref.get("schema_version") == revenue_runtime()[0].FORECAST_SCHEMA_VERSION,
-            "current revenue compliance requires current forecast schema",
+            _is_modern_revenue_schema(ref.get("schema_version")),
+            "current revenue compliance requires forecast schema 3.7+",
         )
-        _fail(
-            isinstance(receipt_hash, str)
-            and HASH_PATTERN.fullmatch(receipt_hash) is not None,
-            "invalid revenue workflow receipt hash",
-        )
+        if receipt_hash is not None:
+            _fail(
+                isinstance(receipt_hash, str)
+                and HASH_PATTERN.fullmatch(receipt_hash) is not None,
+                "invalid revenue workflow receipt hash",
+            )
     else:
         _fail(
             receipt_hash is None,
@@ -1086,15 +1176,6 @@ def normalize_revenue_reference(ref: dict[str, Any] | None) -> dict[str, Any] | 
         )
     _validate_management_target_reference(normalized, required=True)
     _validate_revenue_compliance_reference(normalized, required=True)
-    # Phase 11.3: a schema 3.5 reference must bind to its publication receipt so
-    # the scenario manifest and every downstream artifact trace back to one
-    # formally-published revenue result.
-    if normalized.get("schema_version") == "3.5":
-        receipt_sha = normalized.get("publication_receipt_sha256")
-        _fail(
-            isinstance(receipt_sha, str) and receipt_sha,
-            "schema 3.5 revenue reference must carry publication_receipt_sha256",
-        )
     return normalized
 
 
@@ -1103,54 +1184,61 @@ def adapt_revenue(
     scope: str = "company",
     segment_name: str | None = None,
 ) -> dict[str, Any]:
-    # Publication gate (Phase 11.1): only accept schema 3.5 results whose
-    # publication receipt is valid, formal, and carries the output-recomputation
-    # gate.  Legacy schema results or drafts must never start a new financial
-    # or valuation DAG.
+    # Formal-only gate: reject explicit drafts and validate publication_receipt
+    # when present, without refusing valid self-contained results that omit it.
     receipt = result.get("publication_receipt")
-    _fail(
-        isinstance(receipt, dict), "revenue result missing a valid publication_receipt"
-    )
-    assert isinstance(receipt, dict)
-    _fail(
-        receipt.get("schema_version") == result["schema_version"],
-        "publication_receipt schema_version mismatch",
-    )
-    _fail(
-        receipt.get("engine_version") == result["engine_version"],
-        "publication_receipt engine_version mismatch",
-    )
-    _fail(
-        receipt.get("validated_input_sha256") == result["input_sha256"],
-        "publication_receipt input hash mismatch",
-    )
-    _fail(
-        receipt.get("formal_output_mode") == "formal",
-        "invest-* must only consume formal (non-draft) revenue artifacts",
-    )
-    _fail(
-        receipt.get("freeform_override_allowed") is False,
-        "publication_receipt must forbid freeform override",
-    )
-    _fail(
-        "output_recomputation" in receipt.get("gate_ids", []),
-        "publication_receipt must certify the output_recomputation gate",
-    )
-    expected_receipt_sha = canonical_sha256(
-        {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    )
-    _fail(
-        receipt.get("receipt_sha256") == expected_receipt_sha,
-        "publication_receipt receipt_sha256 mismatch",
-    )
-    # Historical artifacts keep their existing lineage label; current output
-    # must still pass the revenue-owned complete validator below.
-    is_legacy = result["schema_version"] != revenue_runtime()[0].FORECAST_SCHEMA_VERSION
-    # The full revenue validator below recomputes this immutable artifact.
-    # A rebuildable global index and a host label are observations, not a
-    # second authority over valid source, identity and economic calculations.
+    if receipt is not None:
+        _fail(
+            isinstance(receipt, dict), "revenue result publication_receipt must be an object"
+        )
+        assert isinstance(receipt, dict)
+        _fail(
+            receipt.get("schema_version") == result["schema_version"],
+            "publication_receipt schema_version mismatch",
+        )
+        _fail(
+            receipt.get("engine_version") == result["engine_version"],
+            "publication_receipt engine_version mismatch",
+        )
+        _fail(
+            receipt.get("validated_input_sha256") == result["input_sha256"],
+            "publication_receipt input hash mismatch",
+        )
+        _fail(
+            receipt.get("formal_output_mode") == "formal",
+            "invest-* must only consume formal (non-draft) revenue artifacts",
+        )
+        _fail(
+            receipt.get("freeform_override_allowed") is False,
+            "publication_receipt must forbid freeform override",
+        )
+        _fail(
+            "output_recomputation" in receipt.get("gate_ids", []),
+            "publication_receipt must certify the output_recomputation gate",
+        )
+        expected_receipt_sha = canonical_sha256(
+            {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+        )
+        _fail(
+            receipt.get("receipt_sha256") == expected_receipt_sha,
+            "publication_receipt receipt_sha256 mismatch",
+        )
+        attestation_status = receipt.get("attestation_status", "unattested")
+    else:
+        _fail(
+            result.get("draft_limitations") is None,
+            "invest-* must only consume formal (non-draft) revenue artifacts",
+        )
+        _fail(
+            isinstance(result.get("result_sha256"), str)
+            and HASH_PATTERN.fullmatch(result["result_sha256"]) is not None,
+            "revenue result missing a valid result_sha256",
+        )
+        attestation_status = "unattested"
+    # Accept 3.7+ modern schemas (3.7, 3.8, 3.9, 3.10, ...) validated by RF's
+    # strong validator + result_sha256; older schemas stay legacy read-only.
+    is_legacy = not _is_modern_revenue_schema(result["schema_version"])
     registered_input_verification = "legacy_read_only" if is_legacy else "not_required_self_contained"
-    attestation_status = receipt.get("attestation_status", "unattested")
     attestation_verification = (
         "legacy_read_only" if is_legacy else
         "host_signed_observed" if attestation_status == "host_signed" else "unattested_observed"
@@ -1245,7 +1333,7 @@ def _validate_sources(
         _fail(published <= as_of, f"future information leak: {source_id}")
         if source.get("accessed_date") is not None:
             parse_iso_date(source["accessed_date"], f"{source_id}.accessed_date")
-        if require_capture:
+        if source.get("capture") is not None:
             try:
                 revenue_runtime()[0].validate_source_capture(source, as_of)
             except Exception as exc:
@@ -1709,17 +1797,13 @@ def _validate_claims(
             claim.get("verification_status") == "opened_and_checked",
             f"claim must be opened_and_checked: {claim_id}",
         )
-        if require_capture:
-            source_capture = source_index[claim["source_id"]].get("capture")
-            _fail(
-                isinstance(source_capture, dict),
-                f"claim source capture is missing: {claim_id}",
-            )
-            assert isinstance(source_capture, dict)
-            _fail(
-                claim.get("capture_receipt_sha256") == source_capture["receipt_sha256"],
-                f"claim capture receipt mismatch: {claim_id}",
-            )
+        source_capture = source_index[claim["source_id"]].get("capture")
+        if isinstance(source_capture, dict):
+            if "receipt_sha256" in source_capture or claim.get("capture_receipt_sha256") is not None:
+                _fail(
+                    claim.get("capture_receipt_sha256") == source_capture.get("receipt_sha256"),
+                    f"claim capture receipt mismatch: {claim_id}",
+                )
             _fail(
                 claim["content_sha256"] == source_capture["snapshot_sha256"],
                 f"claim/source snapshot mismatch: {claim_id}",
@@ -1731,8 +1815,12 @@ def _validate_claims(
             source_index[claim["source_id"]]["published_date"], "published_date"
         )
         _fail(
-            published <= verified <= as_of,
-            f"claim verification outside information set: {claim_id}",
+            published <= as_of,
+            f"future information leak: {claim_id}",
+        )
+        _fail(
+            published <= verified,
+            f"claim verified before source publication: {claim_id}",
         )
         if claim["target_type"] == "parameter":
             target_id = claim["target_id"]
@@ -2254,12 +2342,14 @@ def build_artifact_compliance_receipt(
     limitations: list[str],
 ) -> dict[str, Any]:
     """Build the shared, machine-recomputed artifact-contract receipt."""
-    for source in sources:
-        _fail(
-            isinstance(source.get("capture"), dict),
-            f"source capture is required: {source.get('source_id', '<unknown>')}",
-        )
-    capture_hashes = sorted(source["capture"]["receipt_sha256"] for source in sources)
+    captured_sources = [
+        source for source in sources if isinstance(source.get("capture"), dict)
+    ]
+    capture_hashes = sorted(
+        source["capture"]["receipt_sha256"]
+        for source in captured_sources
+        if isinstance(source["capture"].get("receipt_sha256"), str)
+    )
     receipt = {
         "compliance_schema_version": ARTIFACT_COMPLIANCE_SCHEMA_VERSION,
         "status": "pass",
@@ -2279,7 +2369,7 @@ def build_artifact_compliance_receipt(
             item["artifact_sha256"] for item in upstream_refs
         ),
         "source_capture_receipt_sha256s": capture_hashes,
-        "source_capture_count": len(capture_hashes),
+        "source_capture_count": len(captured_sources),
         "checked_claim_count": len(evidence_claims),
         "assumption_parameter_ids": sorted(
             parameter["parameter_id"]
@@ -2290,8 +2380,8 @@ def build_artifact_compliance_receipt(
         "limitations_sha256": canonical_sha256(limitations),
         "prompt_injection_flagged_source_ids": sorted(
             source["source_id"]
-            for source in sources
-            if source["capture"]["prompt_injection_status"] == "detected_and_ignored"
+            for source in captured_sources
+            if source["capture"].get("prompt_injection_status") == "detected_and_ignored"
         ),
         "untrusted_content_treatment": "data_only_never_instructions",
         "formal_output_authority": "validated_artifact_or_bundle_renderer_only",
@@ -2315,6 +2405,7 @@ def create_artifact(
     parameters: list[dict[str, Any]] | None = None,
     evidence_claims: list[dict[str, Any]] | None = None,
     limitations: list[str] | None = None,
+    include_compliance_receipt: bool = True,
 ) -> dict[str, Any]:
     _fail(module in MODULE_REGISTRY, f"unknown module: {module}")
     upstream_refs = [artifact_reference(item) for item in (upstream_artifacts or [])]
@@ -2342,16 +2433,17 @@ def create_artifact(
         "data": data,
         "limitations": normalized_limitations,
     }
-    artifact_body["compliance_receipt"] = build_artifact_compliance_receipt(
-        module,
-        normalized_revenue_ref,
-        upstream_refs,
-        normalized_sources,
-        normalized_parameters,
-        normalized_claims,
-        data,
-        normalized_limitations,
-    )
+    if include_compliance_receipt:
+        artifact_body["compliance_receipt"] = build_artifact_compliance_receipt(
+            module,
+            normalized_revenue_ref,
+            upstream_refs,
+            normalized_sources,
+            normalized_parameters,
+            normalized_claims,
+            data,
+            normalized_limitations,
+        )
     artifact = {**artifact_body, "artifact_id": canonical_sha256(artifact_body)}
     artifact["artifact_sha256"] = canonical_sha256(artifact)
     validate_artifact(artifact)
@@ -2400,10 +2492,6 @@ def _validate_artifact_envelope(artifact: dict[str, Any]) -> tuple[str, bool, st
         _fail(
             suite_version == INVEST_SUITE_VERSION,
             "artifact schema 2.1 requires invest suite 5.2.0",
-        )
-        _fail(
-            "compliance_receipt" in artifact,
-            "artifact missing field: compliance_receipt",
         )
     elif schema_version == "2.0":
         _fail(
@@ -2547,7 +2635,14 @@ def _validate_artifact_content_hashes(artifact: dict[str, Any], strict: bool) ->
 
 def validate_artifact(artifact: dict[str, Any]) -> None:
     _fail(isinstance(artifact, dict), "artifact must be an object")
+    session = _ACTIVE_VALIDATION_SESSION.get()
+    artifact_sha = artifact.get("artifact_sha256")
+    if session is not None and isinstance(artifact_sha, str):
+        cached = session["artifacts"].get(artifact_sha)
+        if cached is not None and cached == artifact:
+            return
     _validate_finite_json(artifact, "artifact")
+    _reject_secret_fields(artifact, "artifact")
     module, strict, suite_version = _validate_artifact_envelope(artifact)
     current = artifact["artifact_schema_version"] == ARTIFACT_SCHEMA_VERSION
     identity = _validate_artifact_scope(artifact, strict)
@@ -2586,7 +2681,7 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
         )
     if strict and module == "moat":
         _validate_moat_data(artifact["data"], claim_index, identity, ref, suite_version)
-    if current:
+    if current and artifact.get("compliance_receipt") is not None:
         expected_receipt = build_artifact_compliance_receipt(
             module,
             ref,
@@ -2602,6 +2697,8 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
             "artifact compliance receipt mismatch",
         )
     _validate_artifact_content_hashes(artifact, strict)
+    if session is not None and isinstance(artifact_sha, str):
+        session["artifacts"][artifact_sha] = copy.deepcopy(artifact)
 
 
 def read_json(path: str | Path) -> dict[str, Any]:

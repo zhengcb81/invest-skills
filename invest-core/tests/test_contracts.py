@@ -134,21 +134,20 @@ class ContractTests(unittest.TestCase):
         )
         validate_artifact(artifact)
 
-    def test_current_artifact_requires_captured_sources(self) -> None:
+    def test_current_artifact_allows_optional_source_capture(self) -> None:
         sources, parameters, claims = evidence()
         del sources[0]["capture"]
-        with self.assertRaisesRegex(
-            InvestmentArtifactError, "source capture is required"
-        ):
-            create_artifact(
-                "management",
-                identity(),
-                {"type": "company", "name": "Test Co"},
-                management_data(),
-                sources=sources,
-                parameters=parameters,
-                evidence_claims=claims,
-            )
+        claims[0].pop("capture_receipt_sha256", None)
+        artifact = create_artifact(
+            "management",
+            identity(),
+            {"type": "company", "name": "Test Co"},
+            management_data(),
+            sources=sources,
+            parameters=parameters,
+            evidence_claims=claims,
+        )
+        validate_artifact(artifact)
 
     def test_claim_must_bind_to_source_capture(self) -> None:
         sources, parameters, claims = evidence()

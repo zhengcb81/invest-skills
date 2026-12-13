@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import sys
@@ -26,7 +27,6 @@ from invest_contracts import (  # noqa: E402
     CURRENT_SEMANTIC_SUITE_VERSIONS,
     InvestmentArtifactError,
     SCENARIOS,
-    artifact_reference,
     canonical_sha256,
     create_artifact,
     normalize_revenue_reference,
@@ -34,6 +34,7 @@ from invest_contracts import (  # noqa: E402
     revenue_reference,
     validate_artifact,
     validate_revenue_forecast,
+    validation_session,
     write_new_json,
 )
 from sotp_model import validate_sotp_artifact  # noqa: E402
@@ -57,11 +58,78 @@ def _require(condition: object, message: str) -> None:
         raise InvestmentArtifactError(message)
 
 
-def validate_module_semantics(artifact: dict[str, Any]) -> None:
-    validate_artifact(artifact)
+class ValidationMemo:
+    """Single-run validation cache to avoid redundant re-validation of identical artifacts."""
+
+    def __init__(self) -> None:
+        self._artifacts: dict[str, dict[str, Any]] = {}
+        self._semantic: dict[str, dict[str, Any]] = {}
+        self._bundles: dict[str, dict[str, Any]] = {}
+        self._forecasts: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    @staticmethod
+    def _matches(store: dict[str, dict[str, Any]], artifact: dict[str, Any]) -> bool:
+        sha = artifact.get("artifact_sha256")
+        if not isinstance(sha, str):
+            return False
+        cached = store.get(sha)
+        return cached is not None and cached == artifact
+
+    def has_artifact(self, artifact: dict[str, Any]) -> bool:
+        return self._matches(self._artifacts, artifact)
+
+    def record_artifact(self, artifact: dict[str, Any]) -> None:
+        sha = artifact.get("artifact_sha256")
+        if isinstance(sha, str):
+            self._artifacts[sha] = copy.deepcopy(artifact)
+
+    def has_semantic(self, artifact: dict[str, Any]) -> bool:
+        return self._matches(self._semantic, artifact)
+
+    def record_semantic(self, artifact: dict[str, Any]) -> None:
+        sha = artifact.get("artifact_sha256")
+        if isinstance(sha, str):
+            snapshot = copy.deepcopy(artifact)
+            self._artifacts[sha] = snapshot
+            self._semantic[sha] = snapshot
+
+    def has_bundle(self, artifact: dict[str, Any]) -> bool:
+        return self._matches(self._bundles, artifact)
+
+    def record_bundle(self, artifact: dict[str, Any]) -> None:
+        sha = artifact.get("artifact_sha256")
+        if isinstance(sha, str):
+            snapshot = copy.deepcopy(artifact)
+            self._artifacts[sha] = snapshot
+            self._bundles[sha] = snapshot
+
+    def get_forecast_ref(self, forecast: dict[str, Any]) -> dict[str, Any] | None:
+        sha = forecast.get("result_sha256")
+        if not isinstance(sha, str):
+            return None
+        cached = self._forecasts.get(sha)
+        if cached is not None and cached[0] == forecast:
+            return copy.deepcopy(cached[1])
+        return None
+
+    def record_forecast(self, forecast: dict[str, Any], ref: dict[str, Any]) -> None:
+        sha = forecast.get("result_sha256")
+        if isinstance(sha, str):
+            self._forecasts[sha] = (copy.deepcopy(forecast), copy.deepcopy(ref))
+
+
+def validate_module_semantics(
+    artifact: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> None:
+    if _validated is not None and _validated.has_semantic(artifact):
+        return
+    if _validated is None or not _validated.has_artifact(artifact):
+        validate_artifact(artifact)
     validator = SEMANTIC_VALIDATORS.get(artifact["module"])
     if validator is not None:
         validator(artifact)
+    if _validated is not None:
+        _validated.record_semantic(artifact)
 
 
 def _scope_key(artifact: dict[str, Any]) -> tuple[str, str]:
@@ -154,10 +222,15 @@ def _validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
     return plan
 
 
-def _validate_bundle_inputs(artifacts: list[dict[str, Any]], plan: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+def _validate_bundle_inputs(
+    artifacts: list[dict[str, Any]],
+    plan: dict[str, Any],
+    *,
+    _validated: ValidationMemo | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     _require(isinstance(artifacts, list) and artifacts, "bundle requires artifacts")
     for artifact in artifacts:
-        validate_module_semantics(artifact)
+        validate_module_semantics(artifact, _validated=_validated)
         _require(artifact["module"] not in EXCLUDED_FROM_COMPANY_BUNDLE, f"module does not belong in a company bundle: {artifact['module']}")
     artifact_ids = [artifact["artifact_id"] for artifact in artifacts]
     _require(len(artifact_ids) == len(set(artifact_ids)), "bundle contains duplicate artifact IDs")
@@ -237,10 +310,25 @@ def _summary(
     return summary
 
 
-def validate_bundle_artifact(artifact: dict[str, Any]) -> None:
-    validate_artifact(artifact)
+def validate_bundle_artifact(
+    artifact: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> None:
+    with validation_session():
+        _validate_bundle_artifact_inner(artifact, _validated=_validated)
+
+
+def _validate_bundle_artifact_inner(
+    artifact: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> None:
+    memo = _validated if _validated is not None else ValidationMemo()
+    if memo.has_bundle(artifact):
+        return
+    if not memo.has_artifact(artifact):
+        validate_artifact(artifact)
+        memo.record_artifact(artifact)
     _require(artifact["module"] == "framework", "expected framework bundle artifact")
     if artifact["artifact_schema_version"] != ARTIFACT_SCHEMA_VERSION:
+        memo.record_bundle(artifact)
         return
     data = artifact["data"]
     expected_data_schema = BUNDLE_DATA_SCHEMA_VERSION if artifact["invest_suite_version"] in CURRENT_SEMANTIC_SUITE_VERSIONS else LEGACY_BUNDLE_DATA_SCHEMA_VERSION
@@ -249,8 +337,16 @@ def validate_bundle_artifact(artifact: dict[str, Any]) -> None:
     _require(isinstance(snapshots, list) and snapshots, "bundle must freeze artifact snapshots")
     plan = data.get("bundle_plan_snapshot")
     _validate_plan(plan)
-    _, _, missing_optional = _validate_bundle_inputs(snapshots, plan)
-    _require(artifact["upstream_artifacts"] == [artifact_reference(item) for item in snapshots], "bundle upstream snapshots mismatch")
+    _, _, missing_optional = _validate_bundle_inputs(snapshots, plan, _validated=memo)
+    expected_upstreams = [
+        {
+            "module": item["module"],
+            "artifact_id": item["artifact_id"],
+            "artifact_sha256": item["artifact_sha256"],
+        }
+        for item in snapshots
+    ]
+    _require(artifact["upstream_artifacts"] == expected_upstreams, "bundle upstream snapshots mismatch")
     expected_summary = _summary(
         snapshots, plan, missing_optional,
         include_growth_drivers=expected_data_schema == BUNDLE_DATA_SCHEMA_VERSION,
@@ -263,7 +359,11 @@ def validate_bundle_artifact(artifact: dict[str, Any]) -> None:
     frozen_forecast = data.get("frozen_revenue_forecast")
     if frozen_forecast is not None:
         if expected_data_schema == BUNDLE_DATA_SCHEMA_VERSION:
-            _require(artifact["revenue_forecast_ref"] == revenue_reference(frozen_forecast), "bundle frozen forecast reference mismatch")
+            cached_ref = memo.get_forecast_ref(frozen_forecast)
+            if cached_ref is None:
+                cached_ref = revenue_reference(frozen_forecast)
+                memo.record_forecast(frozen_forecast, cached_ref)
+            _require(artifact["revenue_forecast_ref"] == cached_ref, "bundle frozen forecast reference mismatch")
         else:
             # Legacy lineage has no reference-owner call; retain its validation.
             validate_revenue_forecast(frozen_forecast)
@@ -271,6 +371,7 @@ def validate_bundle_artifact(artifact: dict[str, Any]) -> None:
     supplemental_ids = data.get("supplemental_artifact_ids")
     _require(isinstance(supplemental_ids, list) and len(supplemental_ids) == len(set(supplemental_ids)), "invalid supplemental_artifact_ids")
     _require(set(supplemental_ids) <= {item["artifact_id"] for item in snapshots}, "unknown supplemental artifact ID")
+    memo.record_bundle(artifact)
 
 
 def run_bundle(
@@ -280,14 +381,41 @@ def run_bundle(
     manifest_snapshot: dict[str, Any] | None = None,
     frozen_revenue_forecast: dict[str, Any] | None = None,
     supplemental_artifact_ids: list[str] | None = None,
+    _validated: ValidationMemo | None = None,
 ) -> dict[str, Any]:
+    with validation_session():
+        return _run_bundle_inner(
+            artifacts,
+            plan,
+            manifest_snapshot=manifest_snapshot,
+            frozen_revenue_forecast=frozen_revenue_forecast,
+            supplemental_artifact_ids=supplemental_artifact_ids,
+            _validated=_validated,
+        )
+
+
+def _run_bundle_inner(
+    artifacts: list[dict[str, Any]],
+    plan: dict[str, Any],
+    *,
+    manifest_snapshot: dict[str, Any] | None = None,
+    frozen_revenue_forecast: dict[str, Any] | None = None,
+    supplemental_artifact_ids: list[str] | None = None,
+    _validated: ValidationMemo | None = None,
+) -> dict[str, Any]:
+    memo = _validated if _validated is not None else ValidationMemo()
     plan = _validate_plan(plan)
-    identity, revenue_refs, missing_optional = _validate_bundle_inputs(artifacts, plan)
+    identity, revenue_refs, missing_optional = _validate_bundle_inputs(
+        artifacts, plan, _validated=memo
+    )
     if plan.get("manifest_sha256") is not None:
         _require(isinstance(manifest_snapshot, dict), "manifest_sha256 requires manifest_snapshot")
         _require(canonical_sha256(manifest_snapshot) == plan["manifest_sha256"], "manifest_snapshot hash mismatch")
     if frozen_revenue_forecast is not None:
-        frozen_reference = revenue_reference(frozen_revenue_forecast)
+        frozen_reference = memo.get_forecast_ref(frozen_revenue_forecast)
+        if frozen_reference is None:
+            frozen_reference = revenue_reference(frozen_revenue_forecast)
+            memo.record_forecast(frozen_revenue_forecast, frozen_reference)
         _require(bool(revenue_refs) and frozen_reference == revenue_refs[0], "frozen forecast reference mismatch")
     supplemental_ids = list(supplemental_artifact_ids or [])
     _require(len(supplemental_ids) == len(set(supplemental_ids)), "supplemental artifact IDs must be unique")
@@ -311,13 +439,17 @@ def run_bundle(
         revenue_forecast_ref=revenue_refs[0] if revenue_refs else None,
         upstream_artifacts=artifacts, limitations=limitations,
     )
-    validate_bundle_artifact(bundle)
+    memo.record_artifact(bundle)
+    validate_bundle_artifact(bundle, _validated=memo)
     return bundle
 
 
-def render_bundle_markdown(bundle: dict[str, Any]) -> str:
+def render_bundle_markdown(
+    bundle: dict[str, Any], *, _validated: ValidationMemo | None = None
+) -> str:
     """Render a validated bundle without recalculating any forecast or valuation."""
-    validate_bundle_artifact(bundle)
+    if _validated is None or not _validated.has_bundle(bundle):
+        validate_bundle_artifact(bundle, _validated=_validated)
     data = bundle["data"]
     summary = data["summary"]
     lines = [
@@ -338,7 +470,7 @@ def render_bundle_markdown(bundle: dict[str, Any]) -> str:
     for item in summary["execution_order"]:
         scope = item["scope"].get("name", item["scope"]["type"])
         snapshot = snapshot_by_id[item["artifact_id"]]
-        receipt = snapshot.get("compliance_receipt", {}).get("receipt_sha256", "legacy")
+        receipt = (snapshot.get("compliance_receipt") or {}).get("receipt_sha256") or "legacy"
         lines.append(f"| {item['execution_index']} | {item['module']} | {scope} | `{item['artifact_id'][:12]}` | `{receipt[:12]}` |")
     sotps = [item for item in data["artifact_snapshots"] if item["module"] == "sotp"]
     valuations = [

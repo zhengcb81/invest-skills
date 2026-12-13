@@ -31,7 +31,10 @@ if str(_REVENUE_FORECAST / "scripts") not in sys.path:
 if str(_REVENUE_FORECAST / "tests") not in sys.path:
     sys.path.insert(0, str(_REVENUE_FORECAST / "tests"))
 
-from revenue_core import run_forecast  # noqa: E402
+try:
+    from rf_forecast.reporting.forecast_application import run_forecast  # noqa: E402
+except ImportError:
+    from revenue_core import run_forecast  # noqa: E402
 from test_management_targets import add_target  # noqa: E402
 from test_recognition_bridge import forecast_document  # noqa: E402
 
@@ -288,14 +291,22 @@ def _build_legacy_fixture() -> dict:
     a fixed legacy schema with a moving current/provider engine, or mutate a
     provider-owned cached result while making the test projection.
     """
-    from contracts.evidence import canonical_sha256
-    from revenue_publication import (
-        VerificationContext,
-        build_publication_receipt,
-        expected_publication_gates,
-    )
-
-    from schema_compatibility import SCHEMA_EMIT_ENGINES
+    try:
+        from rf_forecast.contracts.evidence import canonical_sha256
+        from rf_forecast.contracts.schema_compatibility import SCHEMA_EMIT_ENGINES
+        from rf_forecast.reporting.revenue_publication import (
+            VerificationContext,
+            build_publication_receipt,
+            expected_publication_gates,
+        )
+    except ImportError:
+        from contracts.evidence import canonical_sha256
+        from revenue_publication import (
+            VerificationContext,
+            build_publication_receipt,
+            expected_publication_gates,
+        )
+        from schema_compatibility import SCHEMA_EMIT_ENGINES
 
     legacy_schema = "3.4"
     documented = SCHEMA_EMIT_ENGINES[legacy_schema]

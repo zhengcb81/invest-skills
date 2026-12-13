@@ -80,7 +80,10 @@ def collect_step_1_forecast_valid(forecast: dict, forecast_path: Path) -> None:
     # Strong validation: recompute the publication receipt from the embedded input.
     sys.path.insert(0, str(REVENUE_FORECAST / "scripts"))
     try:
-        from revenue_report import validate_published_forecast  # noqa: E402
+        try:
+            from rf_forecast.reporting.revenue_report import validate_published_forecast  # noqa: E402
+        except ImportError:
+            from revenue_report import validate_published_forecast  # noqa: E402
     except Exception as exc:
         raise AssertionError(f"STEP 1 FAILED: cannot import revenue-forecast strong validator: {exc}")
     try:

@@ -34,7 +34,12 @@ def forecast():
 
 
 def test_step_one_does_not_require_a_global_index(forecast):
-    with patch("publication_registry.register_publication", side_effect=OSError("index offline")) as register:
+    try:
+        import rf_forecast.reporting.publication_registry  # noqa: F401
+        target = "rf_forecast.reporting.publication_registry.register_publication"
+    except ImportError:
+        target = "publication_registry.register_publication"
+    with patch(target, side_effect=OSError("index offline")) as register:
         harness.collect_step_1_forecast_valid(forecast, Path("not-used.json"))
     register.assert_not_called()
 
@@ -159,7 +164,10 @@ def test_even_explicit_metadata_refresh_cannot_absorb_economic_drift():
 
 
 def test_frozen_fixture_is_a_real_documented_unsigned_emission():
-    from schema_compatibility import SCHEMA_EMIT_ENGINES
+    try:
+        from rf_forecast.contracts.schema_compatibility import SCHEMA_EMIT_ENGINES
+    except ImportError:
+        from schema_compatibility import SCHEMA_EMIT_ENGINES
     frozen = json.loads(harness.DEFAULT_FORECAST.read_text(encoding="utf-8"))
     assert frozen["engine_version"] in SCHEMA_EMIT_ENGINES[frozen["schema_version"]]
     assert frozen["publication_receipt"]["attestation_status"] == "unattested"

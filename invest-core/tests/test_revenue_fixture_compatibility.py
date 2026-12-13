@@ -29,8 +29,12 @@ def test_default_fixture_session_does_not_invoke_a_host_signer():
 
 
 def test_legacy_fixture_uses_a_documented_output_pair(factory):
-    from schema_compatibility import validating_engine_allowed, requires_bound_input_schema
-    from revenue_report import validate_forecast_output
+    try:
+        from rf_forecast.contracts.schema_compatibility import validating_engine_allowed, requires_bound_input_schema
+        from rf_forecast.reporting.revenue_report import validate_forecast_output
+    except ImportError:
+        from schema_compatibility import validating_engine_allowed, requires_bound_input_schema
+        from revenue_report import validate_forecast_output
     result = factory._build_legacy_fixture()
     assert validating_engine_allowed(result["schema_version"], result["engine_version"], "output")
     assert not requires_bound_input_schema(result["schema_version"])
@@ -40,8 +44,12 @@ def test_legacy_fixture_uses_a_documented_output_pair(factory):
 
 
 def test_new_provider_tags_cannot_retag_or_mutate_the_legacy_fixture(factory, monkeypatch):
-    from schema_compatibility import validating_engine_allowed
-    from revenue_report import validate_forecast_output
+    try:
+        from rf_forecast.contracts.schema_compatibility import validating_engine_allowed
+        from rf_forecast.reporting.revenue_report import validate_forecast_output
+    except ImportError:
+        from schema_compatibility import validating_engine_allowed
+        from revenue_report import validate_forecast_output
     provider = factory.run_forecast(factory.forecast_document())
     provider.update(schema_version="future-provider-schema", engine_version="9999.0.0")
     before = deepcopy(provider)
@@ -73,8 +81,12 @@ def test_cached_fixture_returns_owned_copies_without_recalling_changed_provider(
 
 
 def test_invalid_legacy_pair_stays_rejected_even_after_rehash(factory):
-    from contracts.evidence import canonical_sha256
-    from revenue_report import validate_forecast_output
+    try:
+        from rf_forecast.contracts.evidence import canonical_sha256
+        from rf_forecast.reporting.revenue_report import validate_forecast_output
+    except ImportError:
+        from contracts.evidence import canonical_sha256
+        from revenue_report import validate_forecast_output
     result = factory._build_legacy_fixture()
     result["engine_version"] = "9999.0.0"
     result["result_sha256"] = canonical_sha256({k:v for k,v in result.items() if k != "result_sha256"})

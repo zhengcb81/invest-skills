@@ -25,7 +25,12 @@ def unattested_result():
 @pytest.mark.parametrize("registry", [False, RuntimeError("index unavailable")])
 def test_validated_result_is_independent_of_global_registry(registry):
     result = copy.deepcopy(load_revenue_fixture("direct"))
-    with patch("publication_registry.is_registered", **({"side_effect": registry} if isinstance(registry, Exception) else {"return_value": registry})) as lookup:
+    try:
+        import rf_forecast.reporting.publication_registry  # noqa: F401
+        target = "rf_forecast.reporting.publication_registry.is_registered"
+    except ImportError:
+        target = "publication_registry.is_registered"
+    with patch(target, **({"side_effect": registry} if isinstance(registry, Exception) else {"return_value": registry})) as lookup:
         adapter = adapt_revenue(result)
     lookup.assert_not_called()
     assert adapter["annual_revenue"]["base"] == result["consolidated_forecast"]["base"]["annual_revenue"]

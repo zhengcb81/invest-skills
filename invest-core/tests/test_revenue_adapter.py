@@ -112,7 +112,10 @@ class RevenueAdapterTests(unittest.TestCase):
         # rebuild publication receipt after the capture/source edits above:
         # drop the stale receipt and hash, strong-validate the edited content,
         # then sign with the returned verification context and re-validate.
-        from revenue_publication import build_publication_receipt
+        try:
+            from rf_forecast.reporting.revenue_publication import build_publication_receipt
+        except ImportError:
+            from revenue_publication import build_publication_receipt
 
         result.pop("publication_receipt", None)
         result.pop("result_sha256", None)
@@ -265,11 +268,18 @@ class RevenueAdapterTests(unittest.TestCase):
         impact = max(abs(1.0 - baseline), abs(baseline * 100.0 - baseline))
         sensitivity["max_absolute_terminal_impact"] = impact
         sensitivity["max_relative_terminal_impact"] = impact / baseline
-        from revenue_publication import (
-            VerificationContext,
-            build_publication_receipt,
-            expected_publication_gates,
-        )
+        try:
+            from rf_forecast.reporting.revenue_publication import (
+                VerificationContext,
+                build_publication_receipt,
+                expected_publication_gates,
+            )
+        except ImportError:
+            from revenue_publication import (
+                VerificationContext,
+                build_publication_receipt,
+                expected_publication_gates,
+            )
 
         forged["publication_receipt"] = build_publication_receipt(
             forged,
@@ -325,16 +335,28 @@ class RevenueAdapterTests(unittest.TestCase):
         # then anchored to a legitimate input hash with every hash re-signed,
         # must be rejected by both validate_revenue_forecast and adapt_revenue.
         # Previously ACCEPTED (probe_invest_cross).
-        from revenue_core import (
-            ENGINE_VERSION,
-            canonical_sha256,
-            run_forecast,
-        )
-        from revenue_publication import (
-            VerificationContext,
-            build_publication_receipt,
-            expected_publication_gates,
-        )
+        try:
+            from rf_forecast.engine.revenue_core import (
+                ENGINE_VERSION,
+                canonical_sha256,
+            )
+            from rf_forecast.reporting.forecast_application import run_forecast
+            from rf_forecast.reporting.revenue_publication import (
+                VerificationContext,
+                build_publication_receipt,
+                expected_publication_gates,
+            )
+        except ImportError:
+            from revenue_core import (
+                ENGINE_VERSION,
+                canonical_sha256,
+                run_forecast,
+            )
+            from revenue_publication import (
+                VerificationContext,
+                build_publication_receipt,
+                expected_publication_gates,
+            )
         from test_recognition_bridge import forecast_document
         from invest_contracts import validate_revenue_forecast
 
