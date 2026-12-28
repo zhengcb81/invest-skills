@@ -1,0 +1,40 @@
+{
+  "input_forecast_sha256": "2e5fdc96010669b808c46b445ca12e05258e931d7ed675edf90ece6d80ccba34",
+  "input_forecast_input_sha256": "2e5fdc96010669b808c46b445ca12e05258e931d7ed675edf90ece6d80ccba34",
+  "input_forecast_result_sha256": "6f7ef50f31aa396d2281a475436786c74591cbd8082f988f814ab557c8a94f29",
+  "module_counts": {
+    "financials": 1,
+    "sotp": 1,
+    "valuation": 1
+  },
+  "bundle_sha256": "f3745cc7782a6cd9f583a8dec578ef65d69304881e2bd9e51ad766e23ad32735",
+  "report_sha256": "592dc6d24af43519668a2aa61e1e4fb4051662d13d548bb1e9f17fdfd35075d4",
+  "receipt_sha256": "d888c5cd7c0d1350a188fb7fa6db5901f096014d4e8a8389ec60ce5ff1655806",
+  "receipt_status": "pass",
+  "receipt_freeform": false,
+  "receipt_formal_report_sha256": "e68dd82d66bd0a030c02164a960a2008159738d0349b3f26a9250f3a6f905fc8",
+  "revenue_effective_2030": {
+    "low": 3900116.7765093273,
+    "base": 11499762.68539297,
+    "high": 21997209.28585315
+  },
+  "financials_terminal_net_income": {
+    "low": -3705110.937683861,
+    "base": -9717299.469157059,
+    "high": -14298186.03580455
+  },
+  "valuation_equity": {
+    "low": 7800233.553018655,
+    "base": 40249169.39887539,
+    "high": 131983255.71511891
+  },
+  "sotp_equity": {
+    "low": 7800233.553018655,
+    "base": 40249169.39887539,
+    "high": 131983255.71511891
+  },
+  "report_contains_drivers": true,
+  "report_contains_value_table": true,
+  "invest_skills_head": "ba41522b1732d0300f7c3f0a42ac2d18fdf08781",
+  "revenue_forecast_head": "f6b5d05a7545ddcac3394a7fa7d380c1442a06dc"
+}

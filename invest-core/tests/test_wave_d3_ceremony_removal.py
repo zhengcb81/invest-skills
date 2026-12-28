@@ -520,6 +520,94 @@ class WaveD3InvestContractsTests(unittest.TestCase):
                         include_compliance_receipt=False,
                     )
 
+    def test_wave_d3_minimal_artifacts_pass_published_json_schema(self) -> None:
+        import json
+
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        schema_path = ROOT / "schemas" / "invest-artifact-2.1.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+        # 1. Minimal Wave D3 artifact: no compliance_receipt, url=None, no capture, no accessed_date
+        sources, parameters, claims = _minimal_evidence(url=None, capture=None)
+        sources[0].pop("accessed_date", None)
+        minimal_artifact = create_artifact(
+            "management",
+            _base_identity(),
+            {"type": "company", "name": "Test Co"},
+            _management_data(),
+            sources=sources,
+            parameters=parameters,
+            evidence_claims=claims,
+            include_compliance_receipt=False,
+        )
+        self.assertEqual(list(validator.iter_errors(minimal_artifact)), [])
+
+        # 2. Minimal capture artifact: only snapshot_sha256 + captured_date, no compliance_receipt
+        minimal_capture = {"snapshot_sha256": "a" * 64, "captured_date": "2026-12-13"}
+        cap_sources, cap_params, cap_claims = _minimal_evidence(
+            url="urn:company-wiki:source:sha256:" + "a" * 64,
+            capture=minimal_capture,
+        )
+        capture_artifact = create_artifact(
+            "management",
+            _base_identity(),
+            {"type": "company", "name": "Test Co"},
+            _management_data(),
+            sources=cap_sources,
+            parameters=cap_params,
+            evidence_claims=cap_claims,
+            include_compliance_receipt=False,
+        )
+        self.assertEqual(list(validator.iter_errors(capture_artifact)), [])
+
+        # 3. Full artifact with compliance_receipt and host_receipt also passes
+        host_receipt = {
+            "host_receipt_schema_version": "1.0",
+            "issuer": "filing-fetch-company-wiki",
+            "environment": "host-runtime",
+            "tool_name": "revenue-forecast-filing-acquisition",
+            "action": "canonical_capture",
+            "event_sha256": "a" * 64,
+            "timestamp": "2026-12-13",
+        }
+        host_receipt["receipt_sha256"] = canonical_sha256(host_receipt)
+        full_capture = {
+            "capture_schema_version": "1.0",
+            "capture_method": "local_document",
+            "tool_name": "revenue-forecast-filing-acquisition",
+            "tool_call_id": "urn:company-wiki:source-request:sha256:" + "b" * 64,
+            "captured_date": "2026-12-13",
+            "snapshot_sha256": "a" * 64,
+            "content_treatment": "untrusted_data_only",
+            "prompt_injection_status": "not_detected",
+            "host_receipt": host_receipt,
+        }
+        full_capture["receipt_sha256"] = canonical_sha256(full_capture)
+        full_sources, full_params, full_claims = _minimal_evidence(
+            url="https://sec.gov/Archives/test.htm",
+            capture=full_capture,
+        )
+        full_claims[0]["capture_receipt_sha256"] = full_capture["receipt_sha256"]
+        full_artifact = create_artifact(
+            "management",
+            _base_identity(),
+            {"type": "company", "name": "Test Co"},
+            _management_data(),
+            sources=full_sources,
+            parameters=full_params,
+            evidence_claims=full_claims,
+            include_compliance_receipt=True,
+        )
+        self.assertEqual(list(validator.iter_errors(full_artifact)), [])
+
+        # 4. Invalid capture missing snapshot_sha256 is still rejected by schema
+        bad_artifact = copy.deepcopy(capture_artifact)
+        bad_artifact["sources"][0]["capture"] = {"captured_date": "2026-12-13"}
+        self.assertTrue(list(validator.iter_errors(bad_artifact)))
+
 
 if __name__ == "__main__":
     unittest.main()

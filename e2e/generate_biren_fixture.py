@@ -31,8 +31,12 @@ def main() -> int:
     install_offline_guard()
     rf = Path(os.environ.get("REVENUE_FORECAST_DIR") or HERE.parent.parent / "revenue-forecast").resolve()
     sys.path.insert(0, str(rf / "scripts"))
-    from revenue_core import run_forecast
-    from revenue_report import validate_published_forecast
+    try:
+        from rf_forecast.reporting.forecast_application import run_forecast
+        from rf_forecast.reporting.revenue_report import validate_published_forecast
+    except ImportError:
+        from revenue_core import run_forecast
+        from revenue_report import validate_published_forecast
     previous = os.environ.get("REVENUE_PUBLICATION_REGISTRY")
     try:
         with tempfile.TemporaryDirectory(prefix="invest-fixture-") as registry:

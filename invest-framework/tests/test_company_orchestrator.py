@@ -22,11 +22,13 @@ for path in (
 sys.path.insert(0, str(SUITE / "tests_support"))
 _AGENTS = Path.home() / ".agents" / "skills"
 for _leaf in ("invest-financials", "invest-moat", "invest-management",
-               "invest-distribution", "invest-valuation", "invest-sotp",
-               "invest-compare", "invest-psychology"):
-    _leaf_scripts = _AGENTS / _leaf / "scripts"
-    if _leaf_scripts.is_dir() and str(_leaf_scripts) not in sys.path:
-        sys.path.insert(0, str(_leaf_scripts))
+              "invest-distribution", "invest-valuation", "invest-sotp",
+              "invest-compare", "invest-psychology"):
+    _local_scripts = SUITE / _leaf / "scripts"
+    _fallback_scripts = _AGENTS / _leaf / "scripts"
+    _chosen = _local_scripts if _local_scripts.is_dir() else _fallback_scripts
+    if _chosen.is_dir() and str(_chosen) not in sys.path:
+        sys.path.append(str(_chosen))
 
 from company_orchestrator import run_company, validate_execution, write_execution  # noqa: E402
 from invest_contracts import InvestmentArtifactError, finalize_draft, validate_artifact  # noqa: E402
@@ -283,7 +285,9 @@ class CompanyOrchestratorTests(unittest.TestCase):
                 str(SUITE / "invest-core" / "scripts"),
                 str(Path(__file__).resolve().parents[1] / "scripts"),
             ] + [
-                str(Path.home() / ".agents" / "skills" / leaf / "scripts")
+                str(SUITE / leaf / "scripts")
+                if (SUITE / leaf / "scripts").is_dir()
+                else str(Path.home() / ".agents" / "skills" / leaf / "scripts")
                 for leaf in ("invest-financials", "invest-moat", "invest-management",
                              "invest-distribution", "invest-valuation", "invest-sotp",
                              "invest-compare", "invest-psychology")
@@ -317,7 +321,9 @@ class CompanyOrchestratorTests(unittest.TestCase):
                 str(SUITE / "invest-core" / "scripts"),
                 str(Path(__file__).resolve().parents[1] / "scripts"),
             ] + [
-                str(Path.home() / ".agents" / "skills" / leaf / "scripts")
+                str(SUITE / leaf / "scripts")
+                if (SUITE / leaf / "scripts").is_dir()
+                else str(Path.home() / ".agents" / "skills" / leaf / "scripts")
                 for leaf in ("invest-financials", "invest-moat", "invest-management",
                              "invest-distribution", "invest-valuation", "invest-sotp",
                              "invest-compare", "invest-psychology")

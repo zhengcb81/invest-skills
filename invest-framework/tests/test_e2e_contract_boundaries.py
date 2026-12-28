@@ -127,7 +127,8 @@ def biren_execution():
 def test_intermediate_financial_mutation_is_detected_at_its_public_read(tmp_path, biren_execution):
     output = tmp_path / "run"
     company.write_execution(output, biren_execution)
-    expected = json.loads((harness.EXPECTED_DIR / "expected-0e1cc8d4c73d.json").read_text(encoding="utf-8"))
+    frozen = biren_execution["frozen_revenue_forecast"]
+    expected = json.loads((harness.EXPECTED_DIR / f"expected-{frozen['input_sha256'][:12]}.json").read_text(encoding="utf-8"))
     harness.collect_steps_3_to_8(output, expected)
     path = output / "segment_001_financials.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -156,7 +157,8 @@ def test_live_harness_actually_invokes_phase_checks(tmp_path, biren_execution, m
 
 
 def test_even_explicit_metadata_refresh_cannot_absorb_economic_drift():
-    current = json.loads((harness.EXPECTED_DIR / "expected-0e1cc8d4c73d.json").read_text(encoding="utf-8"))
+    frozen = json.loads(harness.DEFAULT_FORECAST.read_text(encoding="utf-8"))
+    current = json.loads((harness.EXPECTED_DIR / f"expected-{frozen['input_sha256'][:12]}.json").read_text(encoding="utf-8"))
     changed = copy.deepcopy(current)
     changed["valuation_equity"]["base"] *= 1.1
     assert harness.economic_differences(changed, current)
