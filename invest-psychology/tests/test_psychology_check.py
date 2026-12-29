@@ -64,6 +64,18 @@ class PsychologyCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(PsychologyInputError, "hash mismatch"):
             validate_check_output(result)
 
+    def test_sort_keys_roundtrip_output_is_accepted(self) -> None:
+        import json
+
+        result = run_check(valid_input())
+        reserialized = json.loads(json.dumps(result, sort_keys=True))
+        self.assertNotEqual(list(reserialized["answers"]), list(QUESTIONS))
+        validate_check_output(reserialized)
+
+        reserialized["answers"].pop("fomo")
+        with self.assertRaisesRegex(PsychologyInputError, "cover every checklist question"):
+            validate_check_output(reserialized)
+
 
 if __name__ == "__main__":
     unittest.main()

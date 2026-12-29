@@ -48,7 +48,7 @@ def validate_check_output(result: dict[str, Any]) -> None:
     _require(isinstance(result.get("decision"), str) and result["decision"].strip(), "decision is required")
     _require(isinstance(result.get("thesis"), str) and result["thesis"].strip(), "thesis is required")
     answers = result.get("answers")
-    _require(isinstance(answers, dict) and list(answers) == list(QUESTIONS), "psychology output answers must be complete and ordered")
+    _require(isinstance(answers, dict) and set(answers) == set(QUESTIONS), "psychology output answers must cover every checklist question")
     assert isinstance(answers, dict)
     _require(all(value in {"yes", "no", "unknown"} for value in answers.values()), "invalid psychology output answer")
     expected_unknown = [key for key in QUESTIONS if answers[key] == "unknown"]

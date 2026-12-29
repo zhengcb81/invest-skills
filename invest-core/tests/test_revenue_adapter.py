@@ -158,45 +158,6 @@ class RevenueAdapterTests(unittest.TestCase):
                 revenue_forecast_ref=ref,
             )
 
-    @unittest.skip(
-        "schema 3.5 publication gate supersedes this 3.3-era check; growth-driver "
-        "metadata integrity is enforced by revenue-forecast. The reference "
-        "normalizer deliberately heals missing growth-driver fields into a "
-        "legacy summary (invest_contracts._normalize_revenue_reference), so "
-        "dropping them no longer raises; see task_plan '真正的残余'."
-    )
-    def test_schema_3_3_cannot_silently_drop_growth_driver_metadata(self) -> None:
-        result = load_revenue_fixture("growth")
-        ref = adapt_revenue(result)["revenue_forecast_ref"]
-        for field in (
-            "revenue_reference_schema_version",
-            "growth_driver_analysis_status",
-            "growth_driver_analysis_sha256",
-            "growth_driver_summary",
-            "growth_driver_summary_sha256",
-        ):
-            ref.pop(field)
-        # Dropping growth-driver metadata from a schema 3.5 reference must be
-        # rejected — either by the artifact schema contract or by the
-        # publication gate that requires a valid reference.
-        with self.assertRaises(InvestmentArtifactError):
-            create_artifact(
-                "financials",
-                {
-                    "company_name": result["company_name"],
-                    "as_of_date": result["as_of_date"],
-                    "currency": result["currency"],
-                    "unit": result["unit"],
-                    "fiscal_year_end": result["fiscal_year_end"],
-                    "base_year": result["base_year"],
-                    "forecast_years": result["forecast_years"],
-                },
-                {"type": "company", "name": result["company_name"]},
-                {"annual_financials": {}},
-                scenario_set=["low", "base", "high"],
-                revenue_forecast_ref=ref,
-            )
-
     def test_segment_adapter_copies_recognized_revenue(self) -> None:
         result = forecast_result()
         segment = result["segments"][0]

@@ -1384,8 +1384,6 @@ def adapt_revenue(
 def _validate_sources(
     sources: Any,
     as_of_date: str,
-    *,
-    require_capture: bool = False,
 ) -> dict[str, dict[str, Any]]:
     _fail(isinstance(sources, list), "sources must be a list")
     as_of = parse_iso_date(as_of_date, "as_of_date")
@@ -1830,8 +1828,6 @@ def _validate_claims(
     source_index: dict[str, dict[str, Any]],
     parameter_index: dict[str, dict[str, Any]],
     as_of_date: str,
-    *,
-    require_capture: bool = False,
 ) -> dict[str, dict[str, Any]]:
     _fail(isinstance(claims, list), "evidence_claims must be a list")
     as_of = parse_iso_date(as_of_date, "as_of_date")
@@ -2748,7 +2744,7 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
     _validate_artifact_revenue_reference(module, ref, strict, suite_version)
     _validate_artifact_upstream(module, artifact["upstream_artifacts"])
     source_index = _validate_sources(
-        artifact["sources"], identity["as_of_date"], require_capture=current
+        artifact["sources"], identity["as_of_date"]
     )
     parameter_index = _validate_parameters(
         artifact["parameters"], source_index, identity
@@ -2758,7 +2754,6 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
         source_index,
         parameter_index,
         identity["as_of_date"],
-        require_capture=current,
     )
     if strict and module == "management":
         _validate_management_data(

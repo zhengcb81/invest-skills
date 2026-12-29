@@ -71,7 +71,7 @@ def _validate_scenario_policy(policy: Any) -> None:
     _require(policy["scenario_set"] == list(SCENARIOS), "scenario_policy must use exactly low/base/high")
     _require(isinstance(policy["source"], str) and policy["source"].strip(), "scenario_policy.source is required")
     definitions = policy["definitions"]
-    _require(isinstance(definitions, dict) and list(definitions) == list(SCENARIOS), "scenario definitions must be ordered low/base/high")
+    _require(isinstance(definitions, dict) and set(definitions) == set(SCENARIOS), "scenario definitions must cover low/base/high")
     assert isinstance(definitions, dict)
     _require(all(isinstance(value, str) and value.strip() for value in definitions.values()), "scenario definitions must be non-empty")
 

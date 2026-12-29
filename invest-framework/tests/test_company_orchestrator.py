@@ -392,6 +392,22 @@ class CompanyOrchestratorTests(unittest.TestCase):
         self.assertEqual(execution["receipt"]["revenue_compliance_status"], "legacy_read_only_validated")
         self.assertIsNone(execution["receipt"]["revenue_workflow_receipt_sha256"])
 
+    def test_manifest_with_sort_keys_scenario_definitions_runs_cleanly(self) -> None:
+        forecast = forecast_result()
+        manifest = json.loads(json.dumps(manifest_for(forecast), sort_keys=True))
+        self.assertEqual(list(manifest["scenario_policy"]["definitions"]), ["base", "high", "low"])
+        execution = run_company(manifest, forecast)
+        self.assertEqual(execution["receipt"]["status"], "pass")
+        self.assertEqual(
+            [item["scenario"] for item in execution["bundle"]["scenario_manifest"]["scenarios"]],
+            ["low", "base", "high"],
+        )
+
+        missing_def = copy.deepcopy(manifest)
+        missing_def["scenario_policy"]["definitions"].pop("high")
+        with self.assertRaisesRegex(InvestmentArtifactError, "cover low/base/high"):
+            run_company(missing_def, forecast)
+
 
 if __name__ == "__main__":
     unittest.main()
